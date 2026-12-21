@@ -12,8 +12,8 @@
 </head>
 <body>
 <button id="start">Start camera</button>
-<button id="next">Next cover</button>
-<p id="msg">Show both hands. Pinch to switch covers.</p>
+<button id="clear">Clear all</button>
+<p id="msg">Show both hands. Pinch to drop the picture.</p>
 <canvas id="view"></canvas>
 <video id="video" playsinline muted hidden></video>
 
@@ -25,14 +25,15 @@ const video = $("video"), canvas = $("view"), ctx = canvas.getContext("2d");
 
 const covers = ["1.jpg", "2.jpg", "3.jpg", "4.jpg"]
   .map(src => Object.assign(new Image(), { src }));
-let index = 0, pinched = false, tracker;
-const next = () => index = (index + 1) % covers.length;
-$("next").onclick = next;
+let index = 0, pinched = false, lastSwitch = 0, place = null, placed = [], tracker;
+$("clear").onclick = () => { placed = []; place = null; index = 0; };
 
 $("start").onclick = async () => {
   $("start").disabled = true;
   $("msg").textContent = "Loading...";
   try {
+    const missing = covers.filter(c => c.complete && !c.naturalWidth)
+      .map(c => c.src.split("/").pop());
     const { HandLandmarker, FilesetResolver } = await import(CDN + "/vision_bundle.mjs");
     const files = await FilesetResolver.forVisionTasks(CDN + "/wasm");
     tracker = await HandLandmarker.createFromOptions(files, {
@@ -40,13 +41,28 @@ $("start").onclick = async () => {
     });
     video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
     await video.play();
-    $("msg").textContent = "Show both hands. Pinch to switch covers.";
+    $("msg").textContent = missing.length
+      ? "Missing pictures: " + missing.join(", ")
+      : "Show both hands. Pinch to drop the picture.";
     loop();
   } catch (err) {
     $("msg").textContent = "Could not start: " + err.message;
     $("start").disabled = false;
   }
 };
+
+function draw(img, p) {
+  if (!img.naturalWidth) return;
+  const s = Math.min(img.naturalWidth, img.naturalHeight);
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.rotate(p.angle);
+  ctx.drawImage(img, (img.naturalWidth - s) / 2, (img.naturalHeight - s) / 2, s, s,
+                -p.size / 2, -p.size / 2, p.size, p.size);
+  ctx.strokeStyle = "#0f0"; ctx.lineWidth = 2;
+  ctx.strokeRect(-p.size / 2, -p.size / 2, p.size, p.size);
+  ctx.restore();
+}
 
 function loop() {
   const w = canvas.width = video.videoWidth, h = canvas.height = video.videoHeight;
@@ -56,24 +72,26 @@ function loop() {
     .map(hand => hand.map(p => ({ x: (1 - p.x) * w, y: p.y * h })));
   const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
-  const pinching = hands.some(p => dist(p[4], p[8]) < 0.3 * dist(p[0], p[9]));
-  if (pinching && !pinched) next();
-  pinched = pinching;
+  // one pinch = one picture
+  const ratio = hands.map(p => dist(p[4], p[8]) / dist(p[0], p[9]));
+  const open = ratio.every(r => r > 0.5);
+  if (!pinched && ratio.some(r => r < 0.3) && performance.now() - lastSwitch > 800) {
+    if (place) {
+      placed.push({ ...place, img: covers[index] });
+      place = null;
+      index = (index + 1) % covers.length;
+    }
+    pinched = true;
+    lastSwitch = performance.now();
+  } else if (hands.length && open) pinched = false;
 
-  const img = covers[index];
-  if (hands.length === 2 && img.naturalWidth) {
+  if (hands.length === 2 && open) {
     const [a, b] = hands.map(p => p[9]).sort((m, n) => m.x - n.x);
-    const size = dist(a, b) * 0.75;
-    const s = Math.min(img.naturalWidth, img.naturalHeight); // square crop
-    ctx.save();
-    ctx.translate((a.x + b.x) / 2, (a.y + b.y) / 2);
-    ctx.rotate(Math.atan2(b.y - a.y, b.x - a.x));
-    ctx.drawImage(img, (img.naturalWidth - s) / 2, (img.naturalHeight - s) / 2, s, s,
-                  -size / 2, -size / 2, size, size);
-    ctx.strokeStyle = "#0f0"; ctx.lineWidth = 2;
-    ctx.strokeRect(-size / 2, -size / 2, size, size);
-    ctx.restore();
+    place = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, size: dist(a, b) * 0.75,
+              angle: Math.atan2(b.y - a.y, b.x - a.x) };
   }
+  placed.forEach(p => draw(p.img, p));
+  if (place) draw(covers[index], place);
   requestAnimationFrame(loop);
 }
 </script>
